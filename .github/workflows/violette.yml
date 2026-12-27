@@ -1,0 +1,105 @@
+name: Build Violette (gale, no SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Source kernel
+        default: https://github.com/kaelljjrimek969/kernel_xiaomi_gale
+      branch:
+        description: Branch
+        default: "17.0"
+      defconfig:
+        description: Defconfig (kosong = cari otomatis)
+        required: false
+      hz:
+        description: CONFIG_HZ
+        type: choice
+        options: [bawaan, "100", "250", "300", "1000"]
+        default: bawaan
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      REPO: ${{ inputs.repo }}
+      BRANCH: ${{ inputs.branch }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      HZ: ${{ inputs.hz }}
+    steps:
+      - name: Dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip \
+            python3 cpio curl zstd gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Clone source dan clang
+        run: |
+          git clone --depth=1 --recurse-submodules ${BRANCH:+-b "$BRANCH"} "$REPO" kernel
+          mkdir -p "$HOME/neutron" && cd "$HOME/neutron"
+          curl -fLO https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman
+          chmod +x antman && ./antman -S
+          ./bin/clang --version
+
+      - name: Build
+        run: |
+          cd kernel
+          if [ -z "$DEFCONFIG" ]; then
+            DEFCONFIG=$(cd arch/arm64/configs && find . -iname '*gale*' | sed 's|^\./||' | head -n1)
+          fi
+          if [ -z "$DEFCONFIG" ]; then
+            echo "Defconfig gale tidak ketemu. Pilih dari daftar ini lalu isi input:"
+            find arch/arm64/configs -type f
+            exit 1
+          fi
+          echo "Pakai defconfig: $DEFCONFIG"
+          export PATH="$HOME/neutron/bin:$PATH"
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- KCFLAGS=-Wno-error"
+          make $ARGS "$DEFCONFIG"
+          scripts/config --file out/.config -d KSU_SUSFS \
+            --set-str LOCALVERSION "-Violette" -d LOCALVERSION_AUTO
+          if [ "$HZ" != "bawaan" ]; then
+            scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_1000 \
+              -e "HZ_$HZ" --set-val HZ "$HZ"
+          fi
+          make $ARGS olddefconfig
+          grep -E '^CONFIG_HZ(_[0-9]+)?=' out/.config
+          if [ "$HZ" != "bawaan" ] && ! grep -qx "CONFIG_HZ=$HZ" out/.config; then
+            echo "HZ $HZ gagal diterapkan"; exit 1
+          fi
+          if grep -q '^CONFIG_KSU_SUSFS' out/.config; then
+            echo "SUSFS masih aktif"; exit 1
+          fi
+          grep '^CONFIG_KSU' out/.config || echo "Info: KernelSU tidak aktif"
+          make $ARGS -j"$(nproc)"
+
+      - name: Paket AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          OUT=kernel/out/arch/arm64/boot
+          for f in Image.gz-dtb Image.gz Image; do
+            if [ -f "$OUT/$f" ]; then cp "$OUT/$f" ak3/; break; fi
+          done
+          cat > ak3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=Violette
+          do.devicecheck=1
+          device.name1=gale
+          device.name2=gust
+          '; } # end properties
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          cd ak3 && zip -r9 ../Violette-gale-noSUSFS.zip . -x '.git*' README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Violette-gale-noSUSFS
+          path: Violette-gale-noSUSFS.zip
