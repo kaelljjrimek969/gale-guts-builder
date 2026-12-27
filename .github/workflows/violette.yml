@@ -37,8 +37,14 @@ jobs:
         run: |
           git clone --depth=1 --recurse-submodules ${BRANCH:+-b "$BRANCH"} "$REPO" kernel
           mkdir -p "$HOME/neutron" && cd "$HOME/neutron"
-          curl -fLO https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman
-          chmod +x antman && ./antman -S
+          curl -fL --retry 8 --retry-delay 15 --retry-all-errors -o antman \
+            https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman \
+            || { git clone --depth=1 https://github.com/Neutron-Toolchains/antman src && cp src/antman .; }
+          chmod +x antman
+          for i in 1 2 3; do
+            ./antman -S && [ -x bin/clang ] && break
+            sleep 30
+          done
           ./bin/clang --version
 
       - name: Build
