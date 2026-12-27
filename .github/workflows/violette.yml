@@ -51,7 +51,7 @@ jobs:
         run: |
           cd kernel
           if [ -z "$DEFCONFIG" ]; then
-            DEFCONFIG=$(cd arch/arm64/configs && find . -iname '*gale*' | sed 's|^\./||' | head -n1)
+            DEFCONFIG=$(cd arch/arm64/configs && find . -iname '*gale*' ! -iname '*debug*' | sed 's|^\./||' | head -n1)
           fi
           if [ -z "$DEFCONFIG" ]; then
             echo "Defconfig gale tidak ketemu. Pilih dari daftar ini lalu isi input:"
@@ -64,6 +64,8 @@ jobs:
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- KCFLAGS=-Wno-error"
+          # panggilan blocktag MTK memakai 'req' yang sudah tidak ada di fuse
+          perl -0pi -e 's/mtk_btag_pidlog_set_pid_pages\(\s*req->pages,.*?\);/;/sg' fs/fuse/file.c
           make $ARGS "$DEFCONFIG"
           scripts/config --file out/.config -d KSU_SUSFS \
             --set-str LOCALVERSION "-Violette" -d LOCALVERSION_AUTO
@@ -80,7 +82,12 @@ jobs:
             echo "SUSFS masih aktif"; exit 1
           fi
           grep '^CONFIG_KSU' out/.config || echo "Info: KernelSU tidak aktif"
-          make $ARGS -j"$(nproc)"
+          set -o pipefail
+          make $ARGS -k -j"$(nproc)" 2>&1 | tee build.log || {
+            echo "===== RINGKASAN ERROR ====="
+            grep -E 'error:|\*\*\*|undefined symbol' build.log | head -n 80
+            exit 1
+          }
 
       - name: Paket AnyKernel3
         run: |
