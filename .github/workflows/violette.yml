@@ -17,6 +17,18 @@ on:
         type: choice
         options: [bawaan, "100", "250", "300", "1000"]
         default: bawaan
+      ksu:
+        description: Pasang BakaSU (manual hook)
+        type: boolean
+        default: true
+      violet:
+        description: Governor violet
+        type: boolean
+        default: true
+      tweaks:
+        description: "Tweak, pisah spasi: bbr lz4 o3 lto nodebug mglru iosched"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -26,6 +38,9 @@ jobs:
       BRANCH: ${{ inputs.branch }}
       DEFCONFIG: ${{ inputs.defconfig }}
       HZ: ${{ inputs.hz }}
+      KSU: ${{ inputs.ksu }}
+      VIOLET: ${{ inputs.violet }}
+      TWEAKS: ${{ inputs.tweaks }}
     steps:
       - name: Dependensi
         run: |
@@ -47,9 +62,143 @@ jobs:
           done
           ./bin/clang --version
 
+      - name: Siapkan skrip hook
+        run: |
+          cat > "$RUNNER_TEMP/hook.py" <<'PYEOF'
+          import re, sys
+
+          def die(m): sys.exit("HOOK GAGAL: " + m)
+
+          def body(s, pat):
+              m = re.search(pat + r'[^{;]*\{', s)
+              if not m: return None
+              e = s.find('\n}', m.end())
+              return m.start(), m.end(), e
+
+          def patch(path, fn):
+              s = open(path).read()
+              if 'ksu_handle_' in s: die(path + ' sudah berisi hook KSU')
+              open(path, 'w').write(fn(s))
+              print('hook OK:', path)
+
+          def ifdef(code): return '#ifdef CONFIG_KSU_MANUAL_HOOK\n' + code + '\n#endif\n'
+
+          def stat(s):
+              for name, call, anchor in [
+                  ('newfstatat', 'ksu_handle_stat(&dfd, &filename, &flag);', 'error = vfs_fstatat('),
+                  ('fstatat64', 'ksu_handle_stat(&dfd, &filename, &flag);', 'error = vfs_fstatat('),
+                  ('newfstat', 'ksu_handle_newfstat_ret(&fd, &statbuf);', 'return error;'),
+                  ('fstat64', 'ksu_handle_fstat64_ret(&fd, &statbuf);', 'return error;')]:
+                  b = body(s, r'\nSYSCALL_DEFINE\d\(%s,' % name)
+                  if not b: die('stat ' + name)
+                  i = s.rfind(anchor, b[1], b[2])
+                  if i < 0: die('stat anchor ' + name)
+                  i = s.rfind('\n', 0, i) + 1
+                  s = s[:i] + ifdef('\t' + call) + s[i:]
+              inc = list(re.finditer(r'^#include .*\n', s, re.M))[-1].end()
+              decl = """struct stat;
+          struct stat64;
+          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+          extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
+          #endif"""
+              return s[:inc] + ifdef(decl) + s[inc:]
+
+          def execve(s):
+              for name in ('__do_execve_file', 'do_execveat_common'):
+                  b = body(s, r'\nstatic int %s\(' % name)
+                  if b and 'PTR_ERR(filename)' in s[b[1]:b[2]]: break
+              else: die('exec: struktur fs/exec.c beda')
+              start, o, e = b
+              f = s[o:e]
+              f, n = re.subn(r'return PTR_ERR\(filename\);\n', lambda m: m[0] + ifdef(
+                  '\tif (filename)\n\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);'), f, 1)
+              if n != 1: die('exec awal')
+              f = re.sub(r'\tif \(filename\)\n\t\tputname\(filename\);\n(\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n)\treturn retval;',
+                         r'\1\tgoto out_ret;', f, 1)
+              if 'out_ret:\n' not in f: die('exec out_ret')
+              head, tail = f.split('out_ret:\n')
+              if 'goto out_ret' not in head.split('\nout')[0]: die('exec jalur sukses')
+              f = head + 'out_ret:\n' + ifdef(
+                  '\tif (filename)\n\t\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);') + tail
+              decl = """extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+          		void *argv, void *envp, int *flags);
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
+          		void *argv, void *envp, int *flags, int *retval);"""
+              return s[:start] + '\n' + ifdef(decl) + s[start:o] + f + s[e:]
+
+          def simple(pat, decl, call, anchor=None):
+              def fn(s):
+                  b = body(s, pat)
+                  if not b: die(pat)
+                  start, o, e = b
+                  if anchor:
+                      i = s.find(anchor, o, e)
+                      if i < 0: die(anchor)
+                      i = s.rfind('\n', 0, i) + 1
+                      s = s[:i] + ifdef(call) + s[i:]
+                  else:
+                      s = s[:o] + '\n' + ifdef(call) + s[o:]
+                  return s[:start] + '\n' + ifdef(decl) + s[start:]
+              return fn
+
+          patch('fs/stat.c', stat)
+          patch('fs/exec.c', execve)
+          patch('fs/open.c', simple(r'\nSYSCALL_DEFINE3\(faccessat,',
+              'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n\t\tint *mode, int *flags);',
+              '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);'))
+          patch('kernel/reboot.c', simple(r'\nSYSCALL_DEFINE4\(reboot,',
+              'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);',
+              '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);', '/* We only trust'))
+          PYEOF
+
+      - name: Tambah governor violet
+        if: ${{ inputs.violet }}
+        run: |
+          cd kernel/drivers/cpufreq
+          cat > cpufreq_violet.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/cpufreq.h>
+          #include <linux/init.h>
+          #include <linux/module.h>
+
+          static void violet_limits(struct cpufreq_policy *policy)
+          {
+          	__cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+          }
+
+          static struct cpufreq_governor violet_gov = {
+          	.name = "violet",
+          	.owner = THIS_MODULE,
+          	.limits = violet_limits,
+          };
+
+          static int __init violet_init(void)
+          {
+          	return cpufreq_register_governor(&violet_gov);
+          }
+          core_initcall(violet_init);
+          EOF
+          cat >> Kconfig <<'EOF'
+
+          config CPU_FREQ_GOV_VIOLET
+          	bool "violet cpufreq governor"
+          	depends on CPU_FREQ
+          EOF
+          echo 'obj-$(CONFIG_CPU_FREQ_GOV_VIOLET) += cpufreq_violet.o' >> Makefile
+
       - name: Build
         run: |
           cd kernel
+          has() { [[ " $TWEAKS " == *" $1 "* ]]; }
+          cfg() { scripts/config --file out/.config "$@"; }
+          for t in $TWEAKS; do
+            case "$t" in
+              bbr|lz4|o3|lto|nodebug|mglru|iosched) ;;
+              *) echo "Tweak tidak dikenal: $t"; exit 1 ;;
+            esac
+          done
           if [ -z "$DEFCONFIG" ]; then
             DEFCONFIG=$(cd arch/arm64/configs && find . -iname '*gale*' ! -iname '*debug*' | sed 's|^\./||' | head -n1)
           fi
@@ -63,27 +212,61 @@ jobs:
           ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- KCFLAGS=-Wno-error"
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
           # panggilan blocktag MTK memakai 'req' yang sudah tidak ada di fuse
           perl -0pi -e 's/mtk_btag_pidlog_set_pid_pages\(\s*req->pages,.*?\);/;/sg' fs/fuse/file.c
-          make $ARGS "$DEFCONFIG"
-          scripts/config --file out/.config -d KSU_SUSFS \
-            --set-str LOCALVERSION "-Violette" -d LOCALVERSION_AUTO
-          if [ "$HZ" != "bawaan" ]; then
-            scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_1000 \
-              -e "HZ_$HZ" --set-val HZ "$HZ"
+          if [ "$KSU" = "true" ]; then
+            curl -fLSs --retry 8 --retry-all-errors -o ksu-setup.sh \
+              https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh
+            bash ksu-setup.sh
+            python3 "$RUNNER_TEMP/hook.py"
           fi
+          make $ARGS "$DEFCONFIG"
+          if [ "$KSU" = "true" ]; then
+            cfg -e KSU -e KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -e KALLSYMS -e KALLSYMS_ALL
+          fi
+          if [ "$HZ" != "bawaan" ]; then
+            cfg -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_1000 -e "HZ_$HZ" --set-val HZ "$HZ"
+          fi
+          if [ "$VIOLET" = "true" ]; then cfg -e CPU_FREQ_GOV_VIOLET; fi
+          if has bbr; then
+            cfg -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
+          fi
+          if has lz4; then cfg -e CRYPTO_LZ4; fi
+          if has lto; then cfg -d LTO_NONE -e LTO -e LTO_CLANG -e THINLTO; fi
+          if has nodebug; then cfg -d SCHEDSTATS -d SLUB_DEBUG -d DEBUG_PREEMPT; fi
+          if has mglru; then cfg -e LRU_GEN -e LRU_GEN_ENABLED; fi
+          if has iosched; then cfg -e MQ_IOSCHED_DEADLINE -e MQ_IOSCHED_KYBER; fi
           make $ARGS olddefconfig
+
           grep -E '^CONFIG_HZ(_[0-9]+)?=' out/.config
           if [ "$HZ" != "bawaan" ] && ! grep -qx "CONFIG_HZ=$HZ" out/.config; then
             echo "HZ $HZ gagal diterapkan"; exit 1
           fi
+          cek() {
+            grep -qx "CONFIG_$1=y" out/.config && echo "OK: $1" \
+              || echo "::warning::CONFIG_$1 tidak aktif (source tidak mendukung)"
+          }
+          if [ "$VIOLET" = "true" ]; then
+            grep -qx 'CONFIG_CPU_FREQ_GOV_VIOLET=y' out/.config || { echo "Governor violet gagal aktif"; exit 1; }
+          fi
+          if has bbr; then cek TCP_CONG_BBR; fi
+          if has lz4; then cek CRYPTO_LZ4; fi
+          if has lto; then cek THINLTO; fi
+          if has mglru; then cek LRU_GEN; fi
+          if has iosched; then cek MQ_IOSCHED_DEADLINE; cek MQ_IOSCHED_KYBER; fi
+
           if grep -q '^CONFIG_KSU_SUSFS' out/.config; then
             echo "SUSFS masih aktif"; exit 1
           fi
           grep '^CONFIG_KSU' out/.config || echo "Info: KernelSU tidak aktif"
+          if [ "$KSU" = "true" ] && ! { grep -qx 'CONFIG_KSU=y' out/.config && grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config; }; then
+            echo "BakaSU gagal diaktifkan"; exit 1
+          fi
+          FLAGS="-Wno-error"
+          if has o3; then FLAGS="$FLAGS -O3 -mtune=cortex-a55"; fi
           set -o pipefail
-          make $ARGS -k -j"$(nproc)" 2>&1 | tee build.log || {
+          make $ARGS KCFLAGS="$FLAGS" -k -j"$(nproc)" 2>&1 | tee build.log || {
             echo "===== RINGKASAN ERROR ====="
             grep -E 'error:|\*\*\*|undefined symbol' build.log | head -n 80
             exit 1
@@ -93,9 +276,11 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
           OUT=kernel/out/arch/arm64/boot
+          found=
           for f in Image.gz-dtb Image.gz Image; do
-            if [ -f "$OUT/$f" ]; then cp "$OUT/$f" ak3/; break; fi
+            if [ -f "$OUT/$f" ]; then cp "$OUT/$f" ak3/; found=1; break; fi
           done
+          [ -n "$found" ] || { echo "Image kernel tidak ada"; exit 1; }
           cat > ak3/anykernel.sh <<'EOF'
           properties() { '
           kernel.string=Violette
